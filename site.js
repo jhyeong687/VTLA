@@ -59,22 +59,22 @@ const variants = {
     encoder: "Bypassed",
     detail: "Tactile input disabled",
     observe: "The policy receives RGB frames, the task instruction and the robot’s joint state.",
-    condition: "PaliGemma builds the shared context. The spatial force map stays outside the policy.",
-    route: ["vision"]
+    condition: "A0 passes the image and prompt tokens to the action expert without any tactile input.",
+    conditionPaths: [["expert"]]
   },
   prefix: {
     encoder: "CNN encoder",
     detail: "Contact map to prefix token",
-    observe: "Three cameras observe the task and Paxini samples normal force across the gripper’s two contact surfaces.",
-    condition: "A CNN converts the force map into a tactile token that joins the PaliGemma prefix.",
-    route: ["contact", "token"]
+    observe: "The policy reads three camera views, the instruction, joint positions and both fingertip force maps.",
+    condition: "A1.5 inserts one CNN tactile token between the image and prompt tokens in the PaliGemma prefix.",
+    conditionPaths: [["token"], ["expert"]]
   },
   gated: {
     encoder: "Contact statistics",
     detail: "Local and global force features",
-    observe: "Three cameras observe the task and Paxini samples normal force across the gripper’s two contact surfaces.",
-    condition: "Local and global contact statistics gate the conditioning supplied directly to the action expert.",
-    route: ["contact", "gate"]
+    observe: "The policy reads three camera views, the instruction, joint positions and both fingertip force maps.",
+    condition: "A2 sends gated tactile features directly to the action expert alongside the shared context.",
+    conditionPaths: [["expert", "gate"]]
   }
 };
 
@@ -90,7 +90,7 @@ function setupArchitecture(figure) {
   const stages = ["observe", "condition", "predict"];
   const svgNS = "http://www.w3.org/2000/svg";
   let playbackTimer;
-  let runningSignals = [];
+  let frameId;
 
   // Each edge names its actual endpoints. Mobile changes the ports, not the data flow.
   const routes = {
@@ -106,10 +106,10 @@ function setupArchitecture(figure) {
     const group = document.createElementNS(svgNS, "g");
     group.dataset.route = key;
     const line = document.createElementNS(svgNS, "path");
-    const signal = document.createElementNS(svgNS, "path");
+    const signal = document.createElementNS(svgNS, "circle");
     line.setAttribute("class", "connection");
     signal.setAttribute("class", "flow-signal");
-    signal.setAttribute("pathLength", "1");
+    signal.setAttribute("r", "4.8");
     if (route.tactile) {
       group.setAttribute("data-contact", "");
       line.classList.add("tactile");
@@ -168,14 +168,43 @@ function setupArchitecture(figure) {
 
     for (const route of Object.values(routes)) {
       const path = connectionPath(route);
-      route.line.setAttribute("d", path);
-      route.signal.setAttribute("d", path);
+      if (route.line.getAttribute("d") === path) continue;
+      // Recreate changed paths so equal-length edges cannot retain old SVG coordinates.
+      const line = route.line.cloneNode(false);
+      line.setAttribute("d", path);
+      route.line.replaceWith(line);
+      route.line = line;
+      route.length = line.getTotalLength();
     }
   }
 
   function stopSignals() {
-    runningSignals.forEach((animation) => animation.cancel());
-    runningSignals = [];
+    cancelAnimationFrame(frameId);
+    for (const route of Object.values(routes)) route.signal.style.opacity = 0;
+  }
+
+  // Edges in one group advance together. Only the prefix variant chains two groups.
+  function sendSignals(groups) {
+    const start = performance.now();
+    function tick(now) {
+      const elapsed = Math.max(0, now - start);
+      groups.forEach((keys, index) => {
+        const t = (elapsed - 850 * index) / 780;
+        for (const key of keys) {
+          const { line, length, signal } = routes[key];
+          if (t < 0 || t >= 1) {
+            signal.style.opacity = 0;
+            continue;
+          }
+          const point = line.getPointAtLength(t * length);
+          signal.setAttribute("cx", point.x);
+          signal.setAttribute("cy", point.y);
+          signal.style.opacity = Math.min(1, t * 8, (1 - t) * 8);
+        }
+      });
+      if (elapsed < groups.length * 850) frameId = requestAnimationFrame(tick);
+    }
+    frameId = requestAnimationFrame(tick);
   }
 
   function selectStage(stage, animate) {
@@ -184,17 +213,14 @@ function setupArchitecture(figure) {
     stepButtons.forEach((button) => {
       button.setAttribute("aria-pressed", String(button.dataset.step === stage));
     });
-    const prediction = "The Gemma action expert uses the context to predict a 50-step action chunk for the six robot joints.";
+    const prediction = "The action expert predicts 50 steps of target positions for five arm joints and the gripper.";
     stepNote.textContent = stage === "predict" ? prediction : variant[stage];
 
     stopSignals();
     if (!animate || reducedMotion.matches) return;
 
-    const keys = { observe: ["vision"], condition: variant.route, predict: ["expert", "chunk"] }[stage];
-    runningSignals = keys.map((key, index) => routes[key].signal.animate(
-      [{ strokeDashoffset: ".13", opacity: 1 }, { strokeDashoffset: "-1", opacity: 1 }],
-      { duration: 840, delay: index * 800, easing: "linear" }
-    ));
+    const inputs = figure.dataset.variant === "baseline" ? ["vision"] : ["vision", "contact"];
+    sendSignals({ observe: [inputs], condition: variant.conditionPaths, predict: [["chunk"]] }[stage]);
   }
 
   function stopPlayback() {
@@ -216,7 +242,7 @@ function setupArchitecture(figure) {
       }
       selectStage(stage, true);
       index += 1;
-      playbackTimer = setTimeout(next, stage === "observe" ? 1500 : 2300);
+      playbackTimer = setTimeout(next, stage === "condition" ? 2200 : 1600);
     }
     next();
   }
@@ -256,7 +282,11 @@ function setupArchitecture(figure) {
   [variantsInput, flow, controls, stepNote, legend].forEach((element) => { element.hidden = false; });
   figure.querySelector("[data-flow-fallback]").hidden = true;
   showVariant(variantsInput.querySelector(":checked").value, false);
-  if ("ResizeObserver" in window) new ResizeObserver(drawRoutes).observe(flow);
+  if ("ResizeObserver" in window) {
+    const observer = new ResizeObserver(drawRoutes);
+    observer.observe(flow);
+    flow.querySelectorAll(".flow-node").forEach((node) => observer.observe(node));
+  }
   else addEventListener("resize", drawRoutes);
 }
 setupArchitecture(architecture);
@@ -299,6 +329,9 @@ function setupDemo(player) {
   const label = button.querySelector(".transport-label");
   const seek = transport.querySelector(".seek");
   const clock = transport.querySelector(".time");
+  const cue = player.querySelector(".contact-cue");
+  const slow = player.querySelector(".half-speed");
+  const note = player.querySelector(".cue-note");
 
   function timestamp(seconds) {
     const whole = Math.floor(seconds);
@@ -315,6 +348,10 @@ function setupDemo(player) {
     if (!Number.isFinite(video.duration)) return;
     seek.max = video.duration;
     seek.disabled = false;
+    if (!video.controls) {
+      note.hidden = true;
+      cue.hidden = slow.hidden = false;
+    }
     updateTime();
   }
 
@@ -326,14 +363,12 @@ function setupDemo(player) {
 
   function restoreNativeControls() {
     transport.hidden = true;
+    cue.hidden = slow.hidden = true;
+    note.hidden = false;
     video.controls = true;
   }
 
-  button.addEventListener("click", async () => {
-    if (!video.paused && !video.ended) {
-      video.pause();
-      return;
-    }
+  async function startVideo() {
     if (video.ended) video.currentTime = 0;
     button.disabled = true;
     try {
@@ -343,8 +378,25 @@ function setupDemo(player) {
     } finally {
       button.disabled = false;
     }
-  });
+  }
 
+  button.addEventListener("click", () => {
+    if (!video.paused && !video.ended) video.pause();
+    else startVideo();
+  });
+  cue.addEventListener("click", () => {
+    video.currentTime = Math.max(0, Number(cue.dataset.time) - .65);
+    startVideo();
+  });
+  slow.addEventListener("click", () => {
+    video.playbackRate = video.playbackRate === 1 ? .5 : 1;
+    slow.setAttribute("aria-pressed", String(video.playbackRate === .5));
+  });
+  video.addEventListener("play", () => {
+    document.querySelectorAll("#demo video").forEach((other) => {
+      if (other !== video) other.pause();
+    });
+  });
   seek.addEventListener("input", () => {
     video.currentTime = Number(seek.value);
     updateTime();
@@ -356,8 +408,40 @@ function setupDemo(player) {
   video.addEventListener("ended", updateButton);
   video.addEventListener("error", restoreNativeControls);
   video.querySelector("source").addEventListener("error", restoreNativeControls);
+  if (video.error) return;
   video.controls = false;
   transport.hidden = false;
   updateDuration();
 }
 document.querySelectorAll("#demo .demo").forEach(setupDemo);
+
+// Inspect individual cycles without reordering the recorded trace.
+function setupTimingTrace() {
+  const graph = document.querySelector(".loop-bars");
+  const bars = [...graph.children];
+  const input = document.querySelector("#cycle");
+  const time = document.querySelector("#elapsed");
+  const count = document.querySelector("#cycle-n");
+  let current;
+  function inspect() {
+    current?.classList.remove("selected");
+    current = bars[input.valueAsNumber - 1];
+    current.classList.add("selected");
+    count.value = input.value + " / " + bars.length;
+    time.value = (Number(current.dataset.ms) / 1000).toFixed(2) + " s";
+    input.setAttribute("aria-valuetext", "Observation " + input.value + " of " + bars.length + ", " + time.value);
+  }
+  function pick(event) {
+    const bounds = graph.getBoundingClientRect();
+    input.value = 1 + Math.floor((event.clientX - bounds.left) * bars.length / bounds.width);
+    inspect();
+  }
+  graph.addEventListener("pointerdown", pick);
+  graph.addEventListener("pointermove", (event) => {
+    if (event.buttons || event.pointerType === "mouse") pick(event);
+  });
+  input.addEventListener("input", inspect);
+  input.parentElement.hidden = false;
+  inspect();
+}
+setupTimingTrace();
